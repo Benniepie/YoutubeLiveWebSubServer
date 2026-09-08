@@ -448,11 +448,10 @@ def verify_signature(signature_header, data):
     except (ValueError, IndexError):
         return False
 
-
 def send_subscription_request(mode="subscribe"):
     """
     Sends a subscription (or unsubscription) request to the PubSubHubbub hub.
-    This is a fire-and-forget action. The hub will then contact our /webhook.
+    This will persistently retry until successful to bypass transient 503 errors.
     """
     if not CALLBACK_URL_BASE:
         print("\n[ERROR] CALLBACK_URL_BASE is not set!")
@@ -466,22 +465,38 @@ def send_subscription_request(mode="subscribe"):
     print(f"  - Our Callback: {callback_full_url}")
     print(f"  - Topic: {TOPIC_URL}")
 
-    try:
-        response = requests.post(HUB_URL, data={
-            'hub.mode': mode,
-            'hub.callback': callback_full_url,
-            'hub.topic': TOPIC_URL,
-            'hub.secret': SECRET_KEY,
-            'hub.verify': 'async' # Can also be 'sync'
-        })
-        if 200 <= response.status_code < 300:
-            print(f"  - Successfully sent {mode} request to the hub!")
-            print("  - The hub will now send a GET request to your callback URL to verify.")
-        else:
-            print(f"  - Error sending request to hub: {response.status_code}")
-            print(f"  - Response: {response.text}")
-    except requests.exceptions.RequestException as e:
-        print(f"  - An error occurred: {e}")
+    success = False
+    attempt = 1
+
+    while not success:
+        try:
+            response = requests.post(HUB_URL, data={
+                'hub.mode': mode,
+                'hub.callback': callback_full_url,
+                'hub.topic': TOPIC_URL,
+                'hub.secret': SECRET_KEY,
+                'hub.verify': 'async' # Can also be 'sync'
+            })
+            
+            if 200 <= response.status_code < 300:
+                print(f"  - Attempt {attempt}: Successfully sent {mode} request to the hub!")
+                print("  - The hub will now send a GET request to your callback URL to verify.")
+                success = True
+            elif response.status_code == 429:
+                print(f"  - Attempt {attempt}: Rate limited (429). Waiting 60 seconds before retrying...")
+                time.sleep(60)
+                attempt += 1
+            else:
+                print(f"  - Attempt {attempt}: Error {response.status_code} - {response.text}")
+                print("  - Retrying in 10 seconds...")
+                time.sleep(10)
+                attempt += 1
+                
+        except requests.exceptions.RequestException as e:
+            print(f"  - Attempt {attempt}: An error occurred: {e}")
+            print("  - Retrying in 10 seconds...")
+            time.sleep(10)
+            attempt += 1
 
 def subscription_maintenance_loop():
     """
