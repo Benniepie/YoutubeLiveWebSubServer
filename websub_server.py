@@ -47,9 +47,15 @@ from ghost_notifier import GhostNotifier
 from telegram_notifier import TelegramNotifier
 telegram_debug = TelegramNotifier(use_test_bot=True)  # Use test bot for monitoring
 
-# --- Locking Mechanism ---
+# --- Locking Mechanism & State Events ---
 video_locks = {}
 video_locks_mutex = threading.Lock()
+
+# Event to signal when the hub successfully verifies the subscription
+verification_received = threading.Event()
+
+# In-memory cache for the poller to avoid reprocessing the same videos
+poller_cache = {}
 
 def get_video_lock(video_id):
     with video_locks_mutex:
@@ -138,6 +144,54 @@ def trigger_postiz_and_ghost(video_data):
     else:
          print(f"    ℹ️  Ghost already processed for {video_id}. Skipping.")
 
+
+def process_single_entry(entry, raw_xml_string):
+    """
+    Extracts data from a single XML <entry>, saves it, and triggers processing.
+    Shared by both the webhook POST handler and the polling fallback.
+    """
+    ns = {
+        'atom': 'http://www.w3.org/2005/Atom',
+        'yt': 'http://www.youtube.com/xml/schemas/2015'
+    }
+    title = entry.find('atom:title', ns).text
+    video_id = entry.find('yt:videoId', ns).text
+    channel_id = entry.find('yt:channelId', ns).text
+    video_url = entry.find('atom:link', ns).attrib['href']
+    published_time = entry.find('atom:published', ns).text
+    updated_time = entry.find('atom:updated', ns).text
+    
+    # Try to get author info
+    author = entry.find('atom:author', ns)
+    author_name = author.find('atom:name', ns).text if author is not None else None
+    author_uri = author.find('atom:uri', ns).text if author is not None else None
+
+    # Prepare video data
+    video_data = {
+        'video_id': video_id,
+        'channel_id': channel_id,
+        'title': title,
+        'video_url': video_url,
+        'published_time': published_time,
+        'updated_time': updated_time,
+        'author_name': author_name,
+        'author_uri': author_uri,
+        'is_live_stream': 'LIVE' in title.upper()
+    }
+
+    print(f"  - Title: {title}")
+    print(f"  - Video ID: {video_id}")
+    
+    # Save to database
+    video_id_result, is_new, event_type = db.save_notification(video_data, raw_xml_string)
+    
+    print(f"  - Event Type: {event_type}")
+    print(f"  - Is New: {is_new}")
+    
+    # Dispatch to processing function
+    process_video_event(video_data, raw_xml_string, event_type, is_new)
+
+
 # --- Core Logic ---
 def process_video_event(video_data, raw_xml, event_type, is_new, retry_count=0):
     """
@@ -224,14 +278,11 @@ def process_video_event(video_data, raw_xml, event_type, is_new, retry_count=0):
             video_data['description'] = youtube_details.get('description')
 
             # --- Postiz & Ghost Integration ---
-            # Post both live & non-live streams, but only once per video.
-            # We wait for the "second check" (approx 60s) to ensure metadata is stable.
             if is_new:
                 if retry_count == 0:
                     print("  - Scheduling Postiz/Ghost notification check in 60 seconds...")
                     threading.Timer(60.0, trigger_postiz_and_ghost, args=[video_data]).start()
                 else:
-                    # We are in the retry/second check, so trigger immediately
                     trigger_postiz_and_ghost(video_data)
         else:
             print("    ⚠️  Failed to fetch YouTube API metadata")
@@ -334,14 +385,18 @@ def webhook():
     """
     if request.method == 'GET':
         # --- Handle Subscription Verification ---
-        print("Received GET request from Hub for verification.")
+        print("\nReceived GET request from Hub for verification.")
         challenge_token = request.args.get('hub.challenge')
         if not challenge_token:
             print("  - Error: No challenge token found.")
             return "Error: Missing hub.challenge parameter.", 400
 
         print(f"  - Hub Mode: {request.args.get('hub.mode')}")
-        print(f"  - Hub Topic: {request.args.get('hub.topic')}")
+        print(f"  - Lease Seconds Granted: {request.args.get('hub.lease_seconds', 'Unknown')}")
+        
+        # Signal the background thread that verification was successful!
+        verification_received.set()
+        
         print("  - Responding with challenge token to verify.")
         return Response(challenge_token, mimetype='text/plain')
 
@@ -361,7 +416,6 @@ def webhook():
         # 2. Parse the XML notification data
         try:
             xml_root = ET.fromstring(request.data)
-            # Namespace for Atom feeds
             ns = {
                 'atom': 'http://www.w3.org/2005/Atom',
                 'yt': 'http://www.youtube.com/xml/schemas/2015'
@@ -369,47 +423,9 @@ def webhook():
             entry = xml_root.find('atom:entry', ns)
 
             if entry is not None:
-                title = entry.find('atom:title', ns).text
-                video_id = entry.find('yt:videoId', ns).text
-                channel_id = entry.find('yt:channelId', ns).text
-                video_url = entry.find('atom:link', ns).attrib['href']
-                published_time = entry.find('atom:published', ns).text
-                updated_time = entry.find('atom:updated', ns).text
-                
-                # Try to get author info
-                author = entry.find('atom:author', ns)
-                author_name = author.find('atom:name', ns).text if author is not None else None
-                author_uri = author.find('atom:uri', ns).text if author is not None else None
-
-                # Prepare video data
-                video_data = {
-                    'video_id': video_id,
-                    'channel_id': channel_id,
-                    'title': title,
-                    'video_url': video_url,
-                    'published_time': published_time,
-                    'updated_time': updated_time,
-                    'author_name': author_name,
-                    'author_uri': author_uri,
-                    'is_live_stream': 'LIVE' in title.upper()
-                }
-
-                print(f"  - Title: {title}")
-                print(f"  - Video ID: {video_id}")
-                
-                # Save to database
-                raw_xml = request.data.decode('utf-8')
-                video_id_result, is_new, event_type = db.save_notification(video_data, raw_xml)
-                
-                print(f"  - Event Type: {event_type}")
-                print(f"  - Is New: {is_new}")
-                
-                # Dispatch to processing function (handled in current thread but with locking)
-                # We could run this in a separate thread to return 200 immediately,
-                # but for now we keep it synchronous (mostly) to ensure completion before return,
-                # unless a retry is scheduled.
-                process_video_event(video_data, raw_xml, event_type, is_new)
-                
+                # Use our shared processing function
+                raw_xml_string = request.data.decode('utf-8')
+                process_single_entry(entry, raw_xml_string)
             else:
                  # This can happen if a video is deleted. The feed is updated but has no <entry>.
                 print("  - Notification received, but it might be a deletion (no <entry> tag found).")
@@ -432,12 +448,10 @@ def verify_signature(signature_header, data):
     if not signature_header:
         return False
     try:
-        # The header is in the format "sha1=..."
         method, signature = signature_header.split('=')
         if method.lower() != 'sha1':
             return False
 
-        # Calculate our expected signature
         expected_signature = hmac.new(
             SECRET_KEY.encode('utf-8'),
             data,
@@ -448,10 +462,11 @@ def verify_signature(signature_header, data):
     except (ValueError, IndexError):
         return False
 
+
 def send_subscription_request(mode="subscribe"):
     """
     Sends a subscription (or unsubscription) request to the PubSubHubbub hub.
-    This will persistently retry until successful to bypass transient 503 errors.
+    This will persistently retry until successful and verified.
     """
     if not CALLBACK_URL_BASE:
         print("\n[ERROR] CALLBACK_URL_BASE is not set!")
@@ -475,67 +490,124 @@ def send_subscription_request(mode="subscribe"):
                 'hub.callback': callback_full_url,
                 'hub.topic': TOPIC_URL,
                 'hub.secret': SECRET_KEY,
-                'hub.verify': 'async' # Can also be 'sync'
+                'hub.verify': 'async',
+                'hub.lease_seconds': '864000' # Request maximum 10 days
             })
             
             if 200 <= response.status_code < 300:
-                print(f"  - Attempt {attempt}: Successfully sent {mode} request to the hub!")
-                print("  - The hub will now send a GET request to your callback URL to verify.")
-                success = True
+                print(f"  - Attempt {attempt}: POST accepted! Waiting up to 5 mins for verification GET request...")
+                
+                # Clear any old events and wait for the webhook to receive the GET request
+                verification_received.clear()
+                is_verified = verification_received.wait(timeout=300)
+                
+                if is_verified:
+                    print("  - Success! Subscription verified by hub.")
+                    success = True
+                else:
+                    print("  - Attempt timeout: No verification received after 5 minutes. Retrying...")
+                    attempt += 1
             elif response.status_code == 429:
-                print(f"  - Attempt {attempt}: Rate limited (429). Waiting 60 seconds before retrying...")
+                print(f"  - Attempt {attempt}: Rate limited (429). Waiting 60 seconds...")
                 time.sleep(60)
                 attempt += 1
             else:
-                print(f"  - Attempt {attempt}: Error {response.status_code} - {response.text}")
-                print("  - Retrying in 10 seconds...")
-                time.sleep(10)
+                print(f"  - Attempt {attempt}: Error {response.status_code} - Retrying immediately...")
                 attempt += 1
                 
         except requests.exceptions.RequestException as e:
-            print(f"  - Attempt {attempt}: An error occurred: {e}")
-            print("  - Retrying in 10 seconds...")
-            time.sleep(10)
+            print(f"  - Attempt {attempt}: Network error: {e}. Retrying immediately...")
             attempt += 1
+
 
 def subscription_maintenance_loop():
     """
     Periodically resubscribes to the hub (Issue 4).
-    Subscription lasts 7 days, so we resubscribe every 6 days.
-    Also cleans up old locks.
+    Subscription lasts 7-10 days, so we resubscribe every 6 days.
     """
     while True:
-        # Wait 6 days
         time.sleep(6 * 24 * 3600)
-
-        # Maintenance tasks
         print("\n--- Maintenance: Renewing YouTube PubSub Subscription ---")
         send_subscription_request("subscribe")
-
-        # Cleanup locks
+        # Lock cleanup kept empty to avoid race conditions as per original logic
         with video_locks_mutex:
-            # Simple cleanup: remove locks for videos not processed recently?
-            # Since we don't track access time, we'll just clear the dictionary.
-            # This is safe because if a video is being processed, the thread holds a reference to the lock object
-            # (obtained via get_video_lock before we clear here).
-            # Any new request will create a new lock.
-            # The only risk is if Thread A gets lock L1, we clear dict, Thread B gets new lock L2.
-            # Then both run.
-            # So clearing is NOT safe without checking if locked.
-
-            # Safe cleanup: remove only if not locked?
-            # threading.Lock doesn't strictly expose "is_locked()" in a thread-safe way for this purpose
-            # (locked() tells current state, but someone might be about to acquire).
-            # Given the low volume, we'll skip aggressive cleanup to avoid race conditions.
             pass
 
+def xml_polling_loop():
+    """
+    Polls the YouTube XML feed directly every 1 minute with verbose logging.
+    Disguises as a browser to combat YouTube's fake 404 anti-bot outages.
+    """
+    print("\n[POLLER] Starting XML polling fallback thread (60s interval)...", flush=True)
+    
+    # We strictly use the standard feed. The /xml/ version is just a static WebSub stub!
+    feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={YOUTUBE_CHANNEL_ID}"
+    
+    while True:
+        try:
+            # Disguise the request as a standard Windows Chrome browser to bypass bot blocks
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-GB,en;q=0.5'
+            }
+            
+            print(f"\n[POLLER] Fetching feed: {feed_url}", flush=True)
+            response = requests.get(feed_url, headers=headers, timeout=15)
+            print(f"[POLLER] HTTP Status: {response.status_code}", flush=True)
+            
+            if response.status_code == 200:
+                xml_root = ET.fromstring(response.content)
+                ns = {
+                    'atom': 'http://www.w3.org/2005/Atom',
+                    'yt': 'http://www.youtube.com/xml/schemas/2015'
+                }
+                
+                entries = xml_root.findall('atom:entry', ns)
+                print(f"[POLLER] Found {len(entries)} videos in the XML feed.", flush=True)
+                
+                for entry in entries[:3]:
+                    video_id_el = entry.find('yt:videoId', ns)
+                    updated_el = entry.find('atom:updated', ns)
+                    
+                    if video_id_el is not None and updated_el is not None:
+                        video_id = video_id_el.text
+                        updated_time = updated_el.text
+                        print(f"[POLLER] Checking video {video_id} (Updated: {updated_time})...", flush=True)
+                        
+                        if video_id not in poller_cache or poller_cache[video_id] != updated_time:
+                            print(f"[POLLER] -> NEW or UPDATED! Triggering process_single_entry for {video_id}...", flush=True)
+                            poller_cache[video_id] = updated_time
+                            
+                            raw_xml_string = response.content.decode('utf-8')
+                            process_single_entry(entry, raw_xml_string)
+                        else:
+                            print(f"[POLLER] -> No changes for {video_id}, skipping.", flush=True)
+                    else:
+                        print("[POLLER] -> Warning: Malformed entry missing videoId or updated_time.", flush=True)
+            else:
+                print(f"[POLLER] YouTube returned {response.status_code}. (If 404, this is a known YouTube outage/anti-bot bug). Retrying in 60s.", flush=True)
+                            
+        except Exception as e:
+            print(f"[POLLER] Exception during feed check: {e}", flush=True)
+            
+        time.sleep(60)            
+        # Wait 60 seconds before checking again
+        time.sleep(60)
+
 if __name__ == '__main__':
-    # Initial subscription
-    threading.Timer(2.0, send_subscription_request, args=["subscribe"]).start()
+    # Start initial subscription in a daemon thread so it doesn't block shutdown
+    initial_sub_thread = threading.Timer(2.0, send_subscription_request, args=["subscribe"])
+    initial_sub_thread.daemon = True
+    initial_sub_thread.start()
 
     # Start maintenance loop in a daemon thread
     maintenance_thread = threading.Thread(target=subscription_maintenance_loop, daemon=True)
     maintenance_thread.start()
+    
+    # Start the XML polling fallback in a daemon thread
+    polling_thread = threading.Thread(target=xml_polling_loop, daemon=True)
+    polling_thread.start()
 
     print("Starting Flask server on port 5001...")
     app.run(host='0.0.0.0', port=5001, debug=True, use_reloader=False)
